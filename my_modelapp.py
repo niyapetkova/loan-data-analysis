@@ -1,9 +1,7 @@
-
 # -*- coding: utf-8 -*-
 """
 BUS 458: Analytics - From Data to Decisions
-Streamlit Interactive Deployment: Final Project
-Loan Approval + Lender Routing
+Streamlit Interactive Deployment: Loan Approval & Lender Routing
 """
 
 import streamlit as st
@@ -14,29 +12,38 @@ import sklearn
 # ---------------------------------------------------------
 # 1. PAGE CONFIGURATION & MODEL LOADING
 # ---------------------------------------------------------
-st.set_page_config(page_title="Loan Approval", layout="wide")
+st.set_page_config(page_title="Loan Approval", page_icon="🏦", layout="wide")
 
-
+# Updated way to load for performance (Essential for GitHub/Streamlit Cloud deployment)
 @st.cache_resource
-def load_artifacts():
-    # The tree was trained on STANDARDIZED numeric features, so we need the fitted scaler too
+def load_model():
     with open("my_model.pkl", "rb") as file:
-        model = pickle.load(file)
-    with open("my_model.pkl", "rb") as file:
-        scaler = pickle.load(file)
-    return model, scaler
+        return pickle.load(file)
 
-
-model, scaler = load_artifacts()
-
-# Business settings taken from the notebook
-THRESHOLD = 0.20                                   # approve if P(Approved) >= 0.20
-PAYOUTS = {"A": 250, "B": 350, "C": 150}           # payout per approved loan, by lender
-NUMERIC_FEATURES = list(scaler.feature_names_in_)  # the 4 columns the scaler was fit on
+model = load_model()
 
 st.title("Loan Approval Dashboard")
 st.write("BUS 458 Interactive Decision Tool")
 st.divider()
+
+# Business settings from the notebook
+THRESHOLD = 0.20                           # approve if P(Approved) >= 0.20
+PAYOUTS = {"A": 250, "B": 350, "C": 150}   # payout per approved loan, by lender
+
+# The notebook standardized these 4 columns (StandardScaler) before training the tree,
+# so the app applies the same mean / standard deviation (taken from the training set).
+SCALER_MEAN = {
+    "Requested_Loan_Amount": 52076.88891211203,
+    "FICO_score": 632.3656076915038,
+    "Monthly_Gross_Income": 5625.425233827987,
+    "Monthly_Housing_Payment": 1643.5718465879402,
+}
+SCALER_SCALE = {
+    "Requested_Loan_Amount": 33190.13929354462,
+    "FICO_score": 76.62664291743329,
+    "Monthly_Gross_Income": 2412.056287597024,
+    "Monthly_Housing_Payment": 623.4751183952455,
+}
 
 # ---------------------------------------------------------
 # 2. INPUT FORM (3-COLUMN LAYOUT)
@@ -60,14 +67,14 @@ SECTORS = [
 
 
 def fico_group(score):
-    """Standard FICO bands (matches the Fico_Score_group column in the data)."""
-    if score < 580:
+    """FICO tier, using the same cutoffs as the Fico_Score_group column in the data."""
+    if score <= 580:
         return "poor"
-    if score < 670:
+    if score <= 670:
         return "fair"
-    if score < 740:
+    if score <= 740:
         return "good"
-    if score < 800:
+    if score <= 800:
         return "very_good"
     return "excellent"
 
@@ -95,33 +102,42 @@ with col3:
     bankrupt_label = st.selectbox("Ever Bankrupt or Foreclosed?", ["No", "Yes"])
 
 # ---------------------------------------------------------
-# 3. DATA PREPROCESSING (mirrors the notebook)
+# 3. DATA PREPROCESSING
 # ---------------------------------------------------------
-def build_features(lender):
-    """Build the 1-row model input for this applicant, as if sent to the given lender."""
-    row = pd.DataFrame({
-        "Requested_Loan_Amount": [float(loan_amount)],
-        "FICO_score": [float(fico)],
-        "Monthly_Gross_Income": [float(income)],
-        "Monthly_Housing_Payment": [float(housing)],
-        "Ever_Bankrupt_or_Foreclose": [1.0 if bankrupt_label == "Yes" else 0.0],
-        "Reason": [REASONS[reason_label]],
-        "Fico_Score_group": [fico_group(fico)],
-        "Employment_Status": [STATUSES[status_label]],
-        "Employment_Sector": [sector],
-    })
+# Assemble the live user inputs into a 1-row DataFrame
+input_data = pd.DataFrame({
+    "Requested_Loan_Amount": [float(loan_amount)],
+    "FICO_score": [float(fico)],
+    "Monthly_Gross_Income": [float(income)],
+    "Monthly_Housing_Payment": [float(housing)],
+    "Ever_Bankrupt_or_Foreclose": [1.0 if bankrupt_label == "Yes" else 0.0],
+    "Reason": [REASONS[reason_label]],
+    "Fico_Score_group": [fico_group(fico)],
+    "Employment_Status": [STATUSES[status_label]],
+    "Employment_Sector": [sector],
+})
 
-    # Standardize the same 4 numeric columns the scaler was fit on
-    row[NUMERIC_FEATURES] = scaler.transform(row[NUMERIC_FEATURES])
+# Standardize the numeric columns exactly like the notebook
+for col in SCALER_MEAN:
+    input_data[col] = (input_data[col] - SCALER_MEAN[col]) / SCALER_SCALE[col]
 
-    # One-hot encode, then align to the exact training columns.
-    # Training used drop_first=True, so baseline categories (Lender A, full_time, etc.)
-    # have no column; reindex drops them, and any missing dummy is filled with 0.
-    row = pd.get_dummies(row, columns=["Reason", "Fico_Score_group", "Employment_Status", "Employment_Sector"], dtype=float)
-    row["Lender_B"] = 1.0 if lender == "B" else 0.0
-    row["Lender_C"] = 1.0 if lender == "C" else 0.0
-    return row.reindex(columns=model.feature_names_in_, fill_value=0.0)
+# One-hot encode categorical variables
+input_data_encoded = pd.get_dummies(
+    input_data,
+    columns=["Reason", "Fico_Score_group", "Employment_Status", "Employment_Sector"],
+    dtype=float,
+)
 
+# Align columns to match the exact schema the model saw during training.
+# (Training used drop_first=True, so baseline categories have no column, and the
+# Lender_B / Lender_C columns start at 0, which means Lender A.)
+model_columns = model.feature_names_in_
+for col in model_columns:
+    if col not in input_data_encoded.columns:
+        input_data_encoded[col] = 0.0
+
+# Reorder columns to match training order exactly
+input_data_encoded = input_data_encoded[model_columns]
 
 # ---------------------------------------------------------
 # 4. PREDICTION & BUSINESS LOGIC
@@ -129,13 +145,24 @@ def build_features(lender):
 st.divider()
 
 if st.button("Evaluate Loan Application", type="primary"):
-    # Simulate sending this applicant to each lender and compute expected payout
+    # Simulate sending this applicant to each lender and compute the expected payout
     rows = []
     for lender, payout in PAYOUTS.items():
-        prob = model.predict_proba(build_features(lender))[0][1]  # class 1 = Approved
-        rows.append({"Lender": lender, "Approval Probability": prob, "Payout": payout, "Expected Payout": prob * payout})
+        applicant = input_data_encoded.copy()
+        applicant["Lender_B"] = 1.0 if lender == "B" else 0.0
+        applicant["Lender_C"] = 1.0 if lender == "C" else 0.0
+
+        # probabilities[1] is the exact probability of Approved (Class 1)
+        approval_prob = model.predict_proba(applicant)[0][1]
+        rows.append({
+            "Lender": lender,
+            "Approval Probability": approval_prob,
+            "Payout": payout,
+            "Expected Payout": approval_prob * payout,
+        })
     results = pd.DataFrame(rows)
 
+    # Recommend the lender with the highest expected payout
     best = results.loc[results["Expected Payout"].idxmax()]
     best_prob = best["Approval Probability"]
 
@@ -144,7 +171,7 @@ if st.button("Evaluate Loan Application", type="primary"):
     m2.metric("Approval Probability", f"{best_prob * 100:.1f}%")
     m3.metric("Expected Payout", f"${best['Expected Payout']:,.2f}")
 
-    # Apply the 0.20 business threshold (the default 0.50 would approve almost nobody)
+    # Apply business threshold logic (the notebook's 20% cutoff instead of the rigid 50% default)
     if best_prob >= THRESHOLD:
         st.success(f"The prediction is: **Approved** 💲 Route to **Lender {best['Lender']}** (approval probability ≥ {THRESHOLD:.0%})")
     else:
@@ -156,4 +183,3 @@ if st.button("Evaluate Loan Application", type="primary"):
     display["Payout"] = display["Payout"].map("${:,.0f}".format)
     display["Expected Payout"] = display["Expected Payout"].map("${:,.2f}".format)
     st.dataframe(display, hide_index=True)
-
